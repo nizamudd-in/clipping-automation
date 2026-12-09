@@ -48,9 +48,9 @@
     let d = $('key-dialog');
     if (!d) { d = document.createElement('dialog'); d.id = 'key-dialog'; d.className = 'key-dialog'; document.body.append(d); }
     d.innerHTML = '<div class="kd-head"><b>⚙ Settings</b><button type="button" class="mt-link" data-kd="close">✕</button></div>' +
-      '<div class="st-tabs"><button type="button" data-st="key"' + (tab !== 'shortcut' ? ' class="on"' : '') + '>🔑 AI key (free)</button><button type="button" data-st="shortcut"' + (tab === 'shortcut' ? ' class="on"' : '') + '>📌 Shortcut</button><button type="button" data-st="auto"' + (tab === 'auto' ? ' class="on"' : '') + '>⚙ Automation</button></div><div id="st-body"></div>';
+      '<div class="st-tabs"><button type="button" data-st="key"' + (tab !== 'shortcut' && tab !== 'auto' && tab !== 'youtube' ? ' class="on"' : '') + '>🔑 AI key (free)</button><button type="button" data-st="shortcut"' + (tab === 'shortcut' ? ' class="on"' : '') + '>📌 Shortcut</button><button type="button" data-st="auto"' + (tab === 'auto' ? ' class="on"' : '') + '>⚙ Automation</button><button type="button" data-st="youtube"' + (tab === 'youtube' ? ' class="on"' : '') + '>📺 Social</button></div><div id="st-body"></div>';
     if (!d.open) d.showModal();
-    if (tab === 'shortcut') shortcutPane(); else if (tab === 'auto') autoPane(); else keyDialog();
+    if (tab === 'shortcut') shortcutPane(); else if (tab === 'auto') autoPane(); else if (tab === 'youtube') youtubePane(); else keyDialog();
   }
   // ---------- Automation: watch folder, webhook, words to avoid
   async function autoPane() {
@@ -63,17 +63,88 @@
       '<label>Mode <select id="au-mode"><option value="fast"' + (s.watch_mode === 'fast' ? ' selected' : '') + '>Fast</option><option value="balanced"' + (s.watch_mode === 'balanced' ? ' selected' : '') + '>Balanced</option><option value="deep"' + (s.watch_mode === 'deep' ? ' selected' : '') + '>Best</option></select></label></div></div>' +
       '<div class="au-card"><b>🔔 Tell me when a clip is ready</b><small>A web address (Discord webhook, Zapier, your own script). It gets only the title, hook, score and hashtags; the video is never sent.</small>' +
       '<input id="au-hook" placeholder="https://… (leave empty for none)" value="' + esc(s.webhook_url || '') + '"></div>' +
+      '<div class="au-card"><b>📺 Auto-post to Social Media</b>' +
+      '<small>Automatically queue finished clips with generated title, description & hashtags. Last: <b id="au-yt-status">checking…</b>' + (s.yt_last ? ' · ' + esc(s.yt_last) : '') + '</small>' +
+      '<div class="kd-row">' + ['youtube', 'instagram', 'tiktok', 'linkedin', 'twitter'].map(p => '<label class="au-sw"><input type="checkbox" class="au-plat" value="' + p + '"' + ((s.auto_platforms || (s.yt_auto_on ? ['youtube'] : [])).includes(p) ? ' checked' : '') + '><span>' + ({ youtube: 'YouTube', instagram: 'Instagram', tiktok: 'TikTok', linkedin: 'LinkedIn', twitter: 'Twitter / X' }[p]) + '</span></label>').join('') + '</div>' +
+      '<div class="kd-row"><label>YouTube visibility <select id="au-yt-privacy"><option value="private"' + (s.yt_privacy === 'private' ? ' selected' : '') + '>Private</option><option value="unlisted"' + (s.yt_privacy === 'unlisted' ? ' selected' : '') + '>Unlisted</option><option value="public"' + (s.yt_privacy === 'public' ? ' selected' : '') + '>Public</option></select></label>' +
+      '<label>Stagger (min) <input id="au-stagger" type="number" min="0" max="1440" value="' + (s.auto_stagger_minutes ?? 5) + '" style="width:64px"></label>' +
+      '<label>Gap (min) <input id="au-yt-gap" type="number" min="0" max="1440" value="' + (s.yt_gap_minutes ?? 60) + '" style="width:64px"></label>' +
+      '<label>Daily cap <input id="au-yt-cap" type="number" min="0" max="24" value="' + (s.yt_daily_cap ?? 3) + '" style="width:58px"></label>' +
+      '<label>Min score <input id="au-yt-score" type="number" min="0" max="100" value="' + (s.yt_min_score ?? 0) + '" style="width:58px"></label></div>' +
+      '<input id="au-ig-base" placeholder="Instagram HTTPS base URL (optional, e.g. https://cdn.example.com/media)" value="' + esc(s.ig_media_base_url || '') + '">' +
+      '<label class="au-sw"><input type="checkbox" id="au-yt-skip-flagged"' + (s.yt_skip_flagged !== false ? ' checked' : '') + '><span>Skip clips flagged by "Words to avoid"</span></label></div>' +
       '<div class="au-card"><b>🚫 Words to avoid</b><small>A clip whose title, hook, description or captions contain one of these gets a red "Check before posting" tag.</small>' +
       '<textarea id="au-banned" rows="3" placeholder="one word per line or separated by commas">' + esc((s.banned || []).join(', ')) + '</textarea></div>' +
-      '<div class="kd-row"><button type="button" class="primary" data-au="save">Save</button><span class="muted" id="au-note"></span></div>';
+      '<div class="kd-row"><button type="button" class="primary" data-au="save">Save</button><button type="button" data-au="run">▶ Run automation now</button><span class="muted" id="au-note"></span></div>';
+    Promise.all(['youtube', 'instagram', 'tiktok', 'linkedin', 'twitter'].map(p => request('/social/account/' + p).then(a => p + ': ' + (a.name || a.id)).catch(() => null))).then(list => {
+      const ok = list.filter(Boolean); const el = $('au-yt-status');
+      if (el) el.innerHTML = ok.length ? esc(ok.join(' · ')) : 'None connected · <button type="button" class="mt-link" data-st="youtube">Add social credentials</button>';
+    });
   }
   async function autoSave() {
     const note = t => { const n = $('au-note'); if (n) n.textContent = t; };
     note('Saving…');
     try {
-      const s = await request('/automation', { watch_folder: $('au-folder').value.trim(), watch_on: $('au-on').checked, watch_count: Number($('au-count').value) || 4, watch_mode: $('au-mode').value, webhook_url: $('au-hook').value.trim(), banned: $('au-banned').value });
-      note('✓ Saved' + (s.watch_on ? ' · watching ' + s.watch_folder : ''));
+      const plats = Array.from(document.querySelectorAll('.au-plat:checked')).map(x => x.value);
+      const s = await request('/automation', { watch_folder: $('au-folder').value.trim(), watch_on: $('au-on').checked, watch_count: Number($('au-count').value) || 4, watch_mode: $('au-mode').value, webhook_url: $('au-hook').value.trim(), banned: $('au-banned').value, auto_platforms: plats, yt_auto_on: plats.includes('youtube'), yt_privacy: $('au-yt-privacy').value, auto_stagger_minutes: Number($('au-stagger').value) || 0, yt_gap_minutes: Number($('au-yt-gap').value) || 0, yt_daily_cap: Number($('au-yt-cap').value) || 0, yt_min_score: Number($('au-yt-score').value) || 0, ig_media_base_url: $('au-ig-base').value.trim(), yt_skip_flagged: $('au-yt-skip-flagged').checked });
+      note('✓ Saved' + (s.watch_on ? ' · watching ' + s.watch_folder : '') + (plats.length ? ' · auto-post: ' + plats.join(', ') : ''));
     } catch (e) { note('✗ ' + e.message); }
+  }
+  async function autoRun() {
+    const note = t => { const n = $('au-note'); if (n) n.textContent = t; };
+    note('Running automation…');
+    try {
+      const r = await request('/automation/run', {});
+      const st = $('au-status'); if (st && r.status) st.textContent = r.status;
+      note('✓ Automation triggered' + (r.imported ? ' · ' + r.imported + ' video(s) queued' : ' · queue woken'));
+    } catch (e) { note('✗ ' + e.message); }
+  }
+  async function youtubePane(platform = 'youtube') {
+    const b = $('st-body'); b.innerHTML = 'Loading…'; let c = {};
+    try { c = await request('/social/credentials/' + platform); } catch (e) { b.textContent = e.message; return; }
+    const labels = { youtube: 'YouTube', instagram: 'Instagram', tiktok: 'TikTok', linkedin: 'LinkedIn', twitter: 'Twitter / X' };
+    b.innerHTML = '<div class="au-card"><div class="kd-row"><b>🔑 Social Platform Credentials</b><label>Platform <select id="yt-plat">' + Object.entries(labels).map(([k, v]) => '<option value="' + k + '"' + (k === platform ? ' selected' : '') + '>' + v + '</option>').join('') + '</select></label></div>' +
+      '<small>Register this Redirect URI in your ' + labels[platform] + ' developer app: <code>' + esc(c.redirect_uri || (location.origin + '/social-callback')) + '</code></small>' +
+      '<input id="yt-cid" placeholder="OAuth Client ID / Key" value="' + esc(c.client_id || '') + '">' +
+      '<input id="yt-csec" type="password" autocomplete="off" placeholder="' + (c.has_secret ? 'Client Secret saved (paste new one to replace)' : 'OAuth Client Secret') + '">' +
+      '<input id="yt-redir" placeholder="Redirect URI" value="' + esc(c.redirect_uri || (location.origin + '/social-callback')) + '">' +
+      '<div class="kd-row"><button type="button" class="primary" data-yt="save">Save credentials</button><button type="button" data-yt="connect">Connect ' + labels[platform] + '</button><button type="button" class="mt-link" data-yt="check">Refresh</button><button type="button" class="mt-link" data-yt="disconnect">Disconnect</button></div>' +
+      '<small>Account status: <b id="yt-conn-status">checking…</b></small><p class="muted" id="yt-note"></p></div>';
+    $('yt-plat').onchange = e => youtubePane(e.target.value);
+    request('/social/account/' + platform).then(a => { const el = $('yt-conn-status'); if (el) el.textContent = 'Connected: ' + (a.name || a.id); }).catch(() => { const el = $('yt-conn-status'); if (el) el.textContent = 'Not connected'; });
+  }
+  async function youtubeAction(kind) {
+    const p = ($('yt-plat') && $('yt-plat').value) || 'youtube';
+    const note = t => { const n = $('yt-note'); if (n) n.textContent = t; };
+    if (kind === 'save') {
+      note('Saving credentials…');
+      try {
+        await request('/social/credentials/' + p, { client_id: $('yt-cid').value.trim(), client_secret: $('yt-csec').value.trim(), redirect_uri: $('yt-redir').value.trim() });
+        $('yt-csec').value = '';
+        note('✓ Credentials saved for ' + p + '. Click Connect next.');
+      } catch (e) { note('✗ ' + e.message); }
+      return;
+    }
+    if (kind === 'connect') {
+      note('Opening sign-in…');
+      try {
+        const r = await request('/social/connect/' + p, {});
+        if (r.url) window.open(r.url, '_blank', 'noopener');
+        note('Finish sign-in in the new tab, then click Refresh.');
+      } catch (e) { note('✗ ' + e.message); }
+      return;
+    }
+    if (kind === 'check') {
+      try {
+        const a = await request('/social/account/' + p);
+        const el = $('yt-conn-status'); if (el) el.textContent = 'Connected: ' + (a.name || a.id);
+        note('✓ Connected to ' + (a.name || a.id));
+      } catch (e) { const el = $('yt-conn-status'); if (el) el.textContent = 'Not connected'; note('✗ ' + e.message); }
+      return;
+    }
+    if (kind === 'disconnect') {
+      try { await request('/social/disconnect/' + p, {}); const el = $('yt-conn-status'); if (el) el.textContent = 'Not connected'; note('Disconnected.'); } catch (e) { note('✗ ' + e.message); }
+    }
   }
 
   function shortcutPane() {
@@ -143,9 +214,11 @@
     if (e.target.closest('#mt-what')) { panelOpen = !panelOpen; draw(); return; }
     if (e.target.closest('#mt-reset')) { own = {}; saveOwn(); draw(); return; }
     if (e.target.closest('[data-au="save"]')) { autoSave(); return; }
+    if (e.target.closest('[data-au="run"]')) { autoRun(); return; }
+    if (e.target.closest('[data-yt]')) { youtubeAction(e.target.closest('[data-yt]').dataset.yt); return; }
     if (e.target.closest('[data-sc]')) { shortcutAction(e.target.closest('[data-sc]').dataset.sc); return; }
     const f = e.target.closest('[data-feat]'); if (f && cat) { const feat = cat.features.find(x => x.key === f.dataset.feat); const def = feat.modes.includes(mode()); const next = !isOn(feat); if (next === def) delete own[feat.key]; else own[feat.key] = next; saveOwn(); draw(); return; }
-    const stt = e.target.closest('[data-st]'); if (stt) { document.querySelectorAll('.st-tabs button').forEach(x => x.classList.toggle('on', x === stt)); if (stt.dataset.st === 'shortcut') shortcutPane(); else if (stt.dataset.st === 'auto') autoPane(); else keyDialog(); return; }
+    const stt = e.target.closest('[data-st]'); if (stt) { document.querySelectorAll('.st-tabs button').forEach(x => x.classList.toggle('on', x.dataset.st === stt.dataset.st)); if (stt.dataset.st === 'shortcut') shortcutPane(); else if (stt.dataset.st === 'auto') autoPane(); else if (stt.dataset.st === 'youtube') youtubePane(); else keyDialog(); return; }
     const pv = e.target.closest('[data-prov]'); if (pv) { document.querySelectorAll('.kd-p').forEach(x => x.classList.toggle('on', x === pv)); keySteps(pv.dataset.prov); return; }
     const mm = e.target.closest('[data-model]'); if (mm) { $('kd-model').value = mm.dataset.model; return; }
     const ka = e.target.closest('[data-kd]'); if (ka) keyAction(ka.dataset.kd);

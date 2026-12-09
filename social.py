@@ -2,7 +2,9 @@
 import json
 import math
 from contextlib import contextmanager
+from pathlib import Path
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -17,7 +19,9 @@ from timeline import media_path
 YT = "https://www.googleapis.com/youtube/v3"
 IG = "https://graph.instagram.com/v26.0"
 TT = "https://open.tiktokapis.com/v2"
-PLATFORMS = ("youtube","instagram","tiktok")
+LI = "https://api.linkedin.com"
+TW = "https://api.x.com/2"
+PLATFORMS = ("youtube","instagram","tiktok","linkedin","twitter")
 
 
 from social_accounts import access_token as token
@@ -28,7 +32,7 @@ def call(method,url,platform=None,**kwargs):
     if platform:
         headers={**headers,"Authorization":"Bearer "+token(platform)}
     try:
-        response=requests.request(method,url,headers=headers,timeout=(10,120),allow_redirects=False,**kwargs)
+        response=requests.request(method,url,headers=headers,timeout=(15,600),allow_redirects=False,**kwargs)
     except requests.RequestException:
         raise ValueError("Platform connection failed. Check the post on the platform before retrying.") from None
     if not 200<=response.status_code<300:
@@ -55,7 +59,13 @@ def account(platform):
         row=tt("/post/publish/creator_info/query/",{})
         return {"id":row["creator_username"],"name":row["creator_nickname"],"privacy":row["privacy_level_options"],
                 "max_duration":row["max_video_post_duration_sec"]}
-    raise ValueError("Choose YouTube, Instagram or TikTok.")
+    if platform=="linkedin":
+        row=call("GET",LI+"/v2/userinfo",platform).json()
+        return {"id":row["sub"],"name":row.get("name") or row["sub"],"privacy":["PUBLIC","CONNECTIONS"]}
+    if platform=="twitter":
+        row=call("GET",TW+"/users/me",platform).json()["data"]
+        return {"id":row["id"],"name":"@"+row["username"],"privacy":["public"]}
+    raise ValueError("Choose YouTube, Instagram, TikTok, LinkedIn or Twitter.")
 
 
 def upload_url(value,hosts):
@@ -73,11 +83,14 @@ def publish(row,data):
     media=media_path(data,row["clip"])
     size=media.stat().st_size
     if platform=="youtube":
+        snippet={"title":row["title"][:100],"description":(row.get("description") or row["title"])[:5000]}
+        tags=[re.sub(r'[^\w]','',str(t))[:30] for t in (row.get("hashtags") or []) if str(t).strip()]
+        tags=[t for t in tags if t][:15]
+        if tags:snippet["tags"]=tags
         response=call("POST","https://www.googleapis.com/upload/youtube/v3/videos",platform,
                       params={"uploadType":"resumable","part":"snippet,status"},
                       headers={"X-Upload-Content-Length":str(size),"X-Upload-Content-Type":"video/mp4"},
-                      json={"snippet":{"title":row["title"][:100],"description":row["title"]},
-                            "status":{"privacyStatus":row["privacy"]}})
+                      json={"snippet":snippet,"status":{"privacyStatus":row["privacy"]}})
         dest=upload_url(response.headers["Location"],{"www.googleapis.com","youtube.googleapis.com"})
         with media.open("rb") as file:
             return call("PUT",dest,platform,data=file,headers={"Content-Type":"video/mp4"}).json()["id"]
@@ -94,6 +107,44 @@ def publish(row,data):
             time.sleep(5)
         else:raise ValueError("Instagram timed out preparing the Reel.")
         return call("POST",endpoint+"/media_publish",platform,data={"creation_id":container}).json()["id"]
+    if platform=="linkedin":
+        init=call("POST",LI+"/rest/videos?action=initializeUpload",platform,
+                  headers={"Linkedin-Version":"202401","X-Restli-Protocol-Version":"2.0.0"},
+                  json={"initializeUploadRequest":{"owner":f"urn:li:person:{acct['id']}","fileSizeBytes":size,"uploadCaptions":False,"uploadThumbnail":False}}).json()["value"]
+        inst=init["uploadInstructions"][0]
+        dest=upload_url(inst["uploadUrl"],{"www.linkedin.com","api.linkedin.com","dms.licdn.com","media.licdn.com"})
+        with media.open("rb") as file:
+            up=call("PUT",dest,data=file.read(),headers={"Content-Type":"application/octet-stream"})
+        etag=up.headers.get("ETag","").strip('"')
+        call("POST",LI+"/rest/videos?action=finalizeUpload",platform,
+             headers={"Linkedin-Version":"202401","X-Restli-Protocol-Version":"2.0.0"},
+             json={"finalizeUploadRequest":{"video":init["video"],"uploadToken":"","uploadedPartIds":[etag] if etag else []}})
+        post=call("POST",LI+"/rest/posts",platform,
+                  headers={"Linkedin-Version":"202401","X-Restli-Protocol-Version":"2.0.0"},
+                  json={"author":f"urn:li:person:{acct['id']}","commentary":(row.get("description") or row["title"])[:3000],
+                        "visibility":row["privacy"] if row["privacy"] in ("PUBLIC","CONNECTIONS") else "PUBLIC",
+                        "distribution":{"feedDistribution":"MAIN_FEED","targetEntities":[],"thirdPartyDistributionChannels":[]},
+                        "content":{"media":{"id":init["video"],"title":row["title"][:100]}},
+                        "lifecycleState":"PUBLISHED","isReshareDisabledByAuthor":False})
+        return post.headers.get("x-restli-id") or init["video"]
+    if platform=="twitter":
+        up_url="https://upload.twitter.com/1.1/media/upload.json"
+        mid=call("POST",up_url,platform,data={"command":"INIT","total_bytes":size,"media_type":"video/mp4","media_category":"tweet_video"}).json()["media_id_string"]
+        chunk=4*1024*1024
+        with media.open("rb") as file:
+            idx=0
+            while True:
+                part=file.read(chunk)
+                if not part:break
+                call("POST",up_url,platform,data={"command":"APPEND","media_id":mid,"segment_index":idx},files={"media":part})
+                idx+=1
+        fin=call("POST",up_url,platform,data={"command":"FINALIZE","media_id":mid}).json()
+        info=fin.get("processing_info") or {}
+        while info.get("state") in ("pending","in_progress"):
+            time.sleep(min(10,int(info.get("check_after_secs",2))))
+            info=(call("GET",up_url,platform,params={"command":"STATUS","media_id":mid}).json().get("processing_info") or {})
+        if info.get("state")=="failed":raise ValueError("Twitter/X could not process this video.")
+        return call("POST",TW+"/tweets",platform,json={"text":(row.get("description") or row["title"])[:280],"media":{"media_ids":[mid]}}).json()["data"]["id"]
     chunk=min(size,16*1024*1024)
     count=size//chunk
     response=tt("/post/publish/video/init/",{"post_info":{"title":row["title"],"privacy_level":row["privacy"],
@@ -153,6 +204,140 @@ def pick_post_slot(earliest, previous, gap_minutes, daily_cap, tz_minutes):
             if gap and abs(candidate - past) < gap:
                 candidate = past + gap
     return candidate
+
+
+def queue_post(db, identifier, row):
+    now=time.time()
+    records=db.execute(
+        """SELECT p.payload,p.status,j.created,j.updated,j.not_before
+           FROM posts p JOIN jobs j ON json_extract(j.payload,'$.post')=p.id
+           WHERE p.id!=? AND j.kind='social' AND j.status!='canceled'
+             AND p.status IN ('waiting','sending','check platform','submitted')""",
+        (identifier,),
+    )
+    previous=[]
+    for record in records:
+        other=json.loads(record['payload'])
+        if (other['platform'],other['account'])!=(row['platform'],row['account']):continue
+        previous.append(record['updated'] if record['status']=='submitted' else record['not_before'] or record['created'])
+    when=pick_post_slot(max(float(row.get('when',0)),now),previous,row.get('gap_minutes',0),row.get('daily_cap',0),row.get('offset_minutes',0))
+    db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?)",(uuid.uuid4().hex,"social",json.dumps({"post":identifier}),"queued",now,now,when,None,"{}",0))
+    return when
+
+
+def _srt_text(data, clip_id):
+    """Plain spoken text from a clip's .srt file when available."""
+    if not data or not clip_id:return ""
+    try:raw=(Path(data)/(clip_id+".srt")).read_text(encoding="utf-8",errors="ignore")
+    except OSError:return ""
+    lines=[ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().isdigit() and "-->" not in ln]
+    return re.sub(r"\s+"," "," ".join(lines)).strip()[:2000]
+
+
+def _is_generic_title(title):
+    t=title.strip().lower()
+    return not t or t=="dialogue candidate" or bool(re.fullmatch(r"clip\s*\d+",t))
+
+
+def build_post_metadata(clip, data=None, platform="youtube"):
+    """Build platform title, description, and hashtags from clip info (using AI when available, with deterministic fallback)."""
+    title=str(clip.get("title") or "").strip()
+    hook=str(clip.get("hook") or "").strip()
+    desc=str(clip.get("description") or "").strip()
+    reason=str(clip.get("reason") or "").strip()
+    raw_tags=list(clip.get("hashtags") or [])
+    transcript=_srt_text(data,str(clip.get("file") or "").strip())
+    if (_is_generic_title(title) or not desc or not raw_tags) and (transcript or hook or desc):
+        try:
+            import smart
+            model=smart._model(False)
+            if model:
+                out=smart._judge(model,transcript or hook or desc)
+                if out:
+                    if _is_generic_title(title) and out.get("title"):title=str(out["title"]).strip()
+                    extras=smart.post_extras(out,transcript or hook or desc)
+                    if not desc and extras.get("description"):desc=extras["description"]
+                    if not raw_tags and extras.get("hashtags"):raw_tags=extras["hashtags"]
+        except Exception:pass
+    if _is_generic_title(title):
+        fallback=hook or desc or reason or transcript or "NeonClipping Short"
+        title=re.split(r"[.!?\n]+",fallback,maxsplit=1)[0].strip() or "NeonClipping Short"
+    title_limit=100 if platform=="youtube" else (280 if platform=="twitter" else 2200)
+    default_tag={"youtube":"Shorts","instagram":"Reels","tiktok":"fyp"}.get(platform,"video")
+    title=title[:title_limit].strip()
+    tags=[]
+    for t in raw_tags+[default_tag]:
+        clean=re.sub(r"[^\w]","",str(t))[:30]
+        if clean and clean.lower() not in {x.lower() for x in tags}:tags.append(clean)
+        if len(tags)>=8:break
+    summary=desc or hook or reason or (transcript[:220] if transcript else "")
+    tag_line=" ".join("#"+t for t in tags)
+    desc_limit=280 if platform=="twitter" else (2200 if platform in ("instagram","tiktok") else 5000)
+    full_desc="\n\n".join(p for p in (summary,tag_line) if p).strip()[:desc_limit] or title
+    return {"title":title,"description":full_desc,"hashtags":tags}
+
+
+def build_youtube_metadata(clip, data=None):
+    return build_post_metadata(clip,data,"youtube")
+
+
+def _queue_single_platform(app, data, clip, cfg, platform, when=0):
+    data=Path(data)
+    clip_id=str(clip.get("file") or "").strip()
+    if not clip_id:raise ValueError("Missing clip file.")
+    media_path(data,clip_id)
+    acct=account(platform)
+    if platform=="youtube":
+        privacy=str(cfg.get("yt_privacy") or "private")
+        if privacy not in acct["privacy"]:privacy="private"
+    else:
+        privacy=acct["privacy"][0]
+    media_url=""
+    if platform=="instagram":
+        base=str(cfg.get("ig_media_base_url") or "").strip().rstrip("/")
+        if not base.startswith("https://"):raise ValueError("Instagram requires an HTTPS base URL.")
+        media_url=f"{base}/{clip_id}.mp4"
+    meta=build_post_metadata(clip,data,platform)
+    minutes=max(0,min(1440,int(cfg.get("yt_gap_minutes") or 0)))
+    cap=max(0,min(24,int(cfg.get("yt_daily_cap") or 0)))
+    row={"platform":platform,"account":acct["id"],"name":acct["name"],"clip":clip_id,
+         "title":meta["title"],"description":meta["description"],"hashtags":meta["hashtags"],
+         "when":when,"privacy":privacy,"media_url":media_url,"own_brand":False,"paid":False,
+         "gap_minutes":minutes,"daily_cap":cap,"offset_minutes":0}
+    identifier=uuid.uuid5(uuid.NAMESPACE_URL,f"auto:{platform}:{clip_id}").hex
+    with connect(data) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, payload TEXT, status TEXT, external TEXT, metrics TEXT, error TEXT)")
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT id FROM posts WHERE id=?",(identifier,)).fetchone():
+            return {"post":identifier,"platform":platform,"duplicate":True}
+        db.execute("INSERT INTO posts VALUES(?,?,?,NULL,NULL,NULL)",(identifier,json.dumps(row),"waiting"))
+        scheduled=queue_post(db,identifier,row)
+    queue=getattr(app,"processing_queue",None)
+    if queue is not None:queue.wake.set()
+    return {"post":identifier,"platform":platform,"scheduled_at":scheduled,**meta}
+
+
+def auto_queue_youtube(app, data, clip, cfg):
+    """Queue a finished clip for automatic YouTube upload using Automation settings."""
+    return _queue_single_platform(app,data,clip,cfg,"youtube",0)
+
+
+def auto_queue_platforms(app, data, clip, cfg):
+    """Queue a finished clip across all enabled social platforms with optional stagger delay."""
+    platforms=list(cfg.get("auto_platforms") or [])
+    if cfg.get("yt_auto_on") and "youtube" not in platforms:
+        platforms.insert(0,"youtube")
+    stagger=max(0,min(1440,int(cfg.get("auto_stagger_minutes") or 0)))*60
+    now=time.time()
+    queued,errors=[],{}
+    for idx,platform in enumerate(platforms):
+        if platform not in PLATFORMS:continue
+        try:
+            res=_queue_single_platform(app,data,clip,cfg,platform,now+idx*stagger if idx and stagger else 0)
+            queued.append(res)
+        except Exception as exc:
+            errors[platform]=str(exc)
+    return {"queued":queued,"errors":errors}
 
 
 def attach(app,data,state,probe):
@@ -236,30 +421,12 @@ def attach(app,data,state,probe):
             return {"post":identifier}
         except (OSError,KeyError,ValueError,TypeError,OverflowError) as error:raise HTTPException(400,str(error)) from error
 
-    def queue_post(db, identifier, row):
-        now=time.time()
-        records=db.execute(
-            """SELECT p.payload,p.status,j.created,j.updated,j.not_before
-               FROM posts p JOIN jobs j ON json_extract(j.payload,'$.post')=p.id
-               WHERE p.id!=? AND j.kind='social' AND j.status!='canceled'
-                 AND p.status IN ('waiting','sending','check platform','submitted')""",
-            (identifier,),
-        )
-        previous=[]
-        for record in records:
-            other=json.loads(record['payload'])
-            if (other['platform'],other['account'])!=(row['platform'],row['account']):continue
-            previous.append(record['updated'] if record['status']=='submitted' else record['not_before'] or record['created'])
-        when=pick_post_slot(max(float(row.get('when',0)),now),previous,row.get('gap_minutes',0),row.get('daily_cap',0),row.get('offset_minutes',0))
-        db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?)",(uuid.uuid4().hex,"social",json.dumps({"post":identifier}),"queued",now,now,when,None,"{}",0))
-        return when
-
     @app.post('/social/posts/{post}/approve')
     def approve(post:str):
         with connect(data) as db:
             db.execute("BEGIN IMMEDIATE")
             draft=db.execute("SELECT payload,status FROM posts WHERE id=?",(post,)).fetchone()
-            if not draft or draft['status'] not in ('draft','retryable'):
+            if not draft or draft['status'] not in ('draft','retryable','check platform'):
                 raise HTTPException(409,'This draft is no longer awaiting approval.')
             row=json.loads(draft['payload'])
             when=queue_post(db,post,row)

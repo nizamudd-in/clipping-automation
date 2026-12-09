@@ -20,9 +20,26 @@ from urllib.parse import urlparse
 
 EXT = ('.mp4', '.mkv', '.mov', '.webm', '.avi', '.flv', '.ts')
 POLL = 15
-DEFAULTS = {'watch_on': False, 'watch_folder': '', 'watch_count': 4, 'watch_mode': 'fast', 'webhook_url': '', 'banned': []}
+DEFAULTS = {
+    'watch_on': False,
+    'watch_folder': '',
+    'watch_count': 4,
+    'watch_mode': 'fast',
+    'webhook_url': '',
+    'banned': [],
+    'yt_auto_on': False,
+    'yt_privacy': 'private',
+    'yt_gap_minutes': 60,
+    'yt_daily_cap': 3,
+    'yt_min_score': 0,
+    'yt_skip_flagged': True,
+    'auto_platforms': [],
+    'auto_stagger_minutes': 5,
+    'ig_media_base_url': '',
+}
+VALID_PLATFORMS = ('youtube', 'instagram', 'tiktok', 'linkedin', 'twitter')
 _lock = threading.RLock()
-_ctx = {'data': None, 'probe': None, 'queue': lambda: None, 'seen': {}, 'status': 'off', 'last': ''}
+_ctx = {'app': None, 'data': None, 'probe': None, 'queue': lambda: None, 'seen': {}, 'status': 'off', 'last': '', 'yt_last': ''}
 
 
 def _file(data):
@@ -69,6 +86,65 @@ def validate(body):
         out['banned'] = [w.strip()[:40] for w in map(str, words) if w.strip()][:300]
     if out.get('watch_on') and not (out.get('watch_folder') or read().get('watch_folder')):
         raise ValueError('Choose a folder to watch first.')
+    if 'yt_auto_on' in body:
+        out['yt_auto_on'] = bool(body.get('yt_auto_on'))
+    if 'yt_privacy' in body:
+        privacy = str(body.get('yt_privacy') or '').strip().lower()
+        if privacy not in ('private', 'unlisted', 'public'):
+            raise ValueError('Choose private, unlisted, or public for YouTube visibility.')
+        out['yt_privacy'] = privacy
+    if 'yt_gap_minutes' in body:
+        gap = int(body.get('yt_gap_minutes') or 0)
+        if not 0 <= gap <= 1440:
+            raise ValueError('Choose a gap between 0 and 1440 minutes.')
+        out['yt_gap_minutes'] = gap
+    if 'yt_daily_cap' in body:
+        cap = int(body.get('yt_daily_cap') or 0)
+        if not 0 <= cap <= 24:
+            raise ValueError('Choose a daily YouTube limit between 0 and 24.')
+        out['yt_daily_cap'] = cap
+    if 'yt_min_score' in body:
+        score = int(body.get('yt_min_score') or 0)
+        if not 0 <= score <= 100:
+            raise ValueError('Choose a minimum score between 0 and 100.')
+        out['yt_min_score'] = score
+    if 'yt_skip_flagged' in body:
+        out['yt_skip_flagged'] = bool(body.get('yt_skip_flagged'))
+    if 'auto_platforms' in body:
+        raw = body.get('auto_platforms') or []
+        if isinstance(raw, str):
+            raw = [p.strip() for p in raw.split(',') if p.strip()]
+        if not isinstance(raw, list):
+            raise ValueError('Choose valid social platforms.')
+        cleaned = []
+        for p in raw:
+            p = str(p).strip().lower()
+            if p not in VALID_PLATFORMS:
+                raise ValueError(f'Unsupported platform: {p}')
+            if p not in cleaned:
+                cleaned.append(p)
+        out['auto_platforms'] = cleaned
+        if 'yt_auto_on' not in body:
+            out['yt_auto_on'] = 'youtube' in cleaned
+    elif 'yt_auto_on' in body:
+        current = list(read().get('auto_platforms') or [])
+        if out['yt_auto_on'] and 'youtube' not in current:
+            current.insert(0, 'youtube')
+        elif not out['yt_auto_on'] and 'youtube' in current:
+            current.remove('youtube')
+        out['auto_platforms'] = current
+    if 'auto_stagger_minutes' in body:
+        stagger = int(body.get('auto_stagger_minutes') or 0)
+        if not 0 <= stagger <= 1440:
+            raise ValueError('Choose a platform stagger between 0 and 1440 minutes.')
+        out['auto_stagger_minutes'] = stagger
+    if 'ig_media_base_url' in body:
+        base = str(body.get('ig_media_base_url') or '').strip().rstrip('/')
+        if base:
+            p = urlparse(base)
+            if p.scheme != 'https' or not p.hostname or p.username or p.password:
+                raise ValueError('Instagram base URL must be a clean https:// address.')
+        out['ig_media_base_url'] = base
     return out
 
 
@@ -92,8 +168,41 @@ def check_clip(clip_texts, data=None):
     return lint(clip_texts, read(data).get('banned'))
 
 
+def auto_post_youtube(data, clip):
+    """Queue a finished clip for enabled social platforms (background thread, never raises)."""
+    cfg = read(data)
+    platforms = list(cfg.get('auto_platforms') or [])
+    if cfg.get('yt_auto_on') and 'youtube' not in platforms:
+        platforms.insert(0, 'youtube')
+    if not platforms:
+        return
+    if cfg.get('yt_skip_flagged', True) and clip.get('flags'):
+        _ctx['yt_last'] = 'skipped (flagged)'
+        return
+    if int(clip.get('score') or 0) < int(cfg.get('yt_min_score') or 0):
+        _ctx['yt_last'] = 'skipped (low score)'
+        return
+
+    def work():
+        try:
+            import social
+            res = social.auto_queue_platforms(_ctx.get('app'), data, clip, {**cfg, 'auto_platforms': platforms})
+            ok = [q.get('platform') for q in res.get('queued') or []]
+            errs = res.get('errors') or {}
+            if ok and not errs:
+                _ctx['yt_last'] = 'queued: ' + ', '.join(ok)
+            elif ok and errs:
+                _ctx['yt_last'] = 'queued: ' + ', '.join(ok) + ' (errors: ' + ', '.join(errs.keys()) + ')'
+            elif errs:
+                _ctx['yt_last'] = 'error: ' + '; '.join(f'{k}: {v}' for k, v in errs.items())
+        except Exception as exc:   # noqa: BLE001 - auto-post errors must never break clipping
+            _ctx['yt_last'] = f'error: {exc}'
+    threading.Thread(target=work, daemon=True, name='social-auto-post').start()
+
+
 def notify(data, clip):
-    """Tell the webhook about a finished clip (background thread, never raises)."""
+    """Tell the webhook and YouTube auto-poster about a finished clip (background threads, never raises)."""
+    auto_post_youtube(data, clip)
     url = read(data).get('webhook_url')
     if not url:
         return
@@ -132,13 +241,14 @@ def _import_file(path, cfg):
     return meta
 
 
-def _scan_once():
+def _scan_once(force=False):
     cfg = read()
-    if not cfg['watch_on'] or not cfg['watch_folder'] or not Path(cfg['watch_folder']).is_dir():
+    if (not force and not cfg['watch_on']) or not cfg['watch_folder'] or not Path(cfg['watch_folder']).is_dir():
         _ctx['status'] = 'off' if not cfg['watch_on'] else 'folder missing'
-        return
+        return 0
     _ctx['status'] = 'watching'
     now = time.time()
+    imported = 0
     for f in sorted(Path(cfg['watch_folder']).iterdir()):
         if not f.is_file() or f.suffix.lower() not in EXT:
             continue
@@ -150,19 +260,31 @@ def _scan_once():
         row = _ctx['seen'].get(key)
         if row == 'done' or st.st_size < 200_000:
             continue
-        if row != st.st_size or now - st.st_mtime < 20:      # still being written: wait for a quiet poll
+        if not force and (row != st.st_size or now - st.st_mtime < 20):      # still being written: wait for a quiet poll
             _ctx['seen'][key] = st.st_size
             continue
         if _import_file(f, cfg) is not None:
             _ctx['seen'][key] = 'done'
             _ctx['last'] = f.name
+            imported += 1
         else:
             _ctx['seen'][key] = 'done'      # not a video, or no queue yet: do not retry every 15 s
     seen_file = Path(_ctx['data']) / 'preferences' / 'watch-seen.json'
     try:
+        seen_file.parent.mkdir(parents=True, exist_ok=True)
         seen_file.write_text(json.dumps([k for k, v in _ctx['seen'].items() if v == 'done']), encoding='utf-8')
     except OSError:
         pass
+    return imported
+
+
+def run_now(data=None):
+    """Trigger an immediate watch-folder scan and wake the social/job queue."""
+    imported = _scan_once(force=True)
+    queue = _ctx['queue']()
+    if queue is not None:
+        queue.wake.set()
+    return {'ok': True, 'imported': imported, 'status': _ctx['status'], 'last': _ctx['last'], 'yt_last': _ctx['yt_last']}
 
 
 def _loop():
@@ -182,17 +304,21 @@ def _loop():
 
 def attach(app, data, probe):
     from fastapi import HTTPException
-    _ctx.update(data=data, probe=probe, queue=lambda: getattr(app, 'processing_queue', None))
+    _ctx.update(app=app, data=data, probe=probe, queue=lambda: getattr(app, 'processing_queue', None))
 
     @app.get('/automation')
     def get_settings():
-        return {**read(data), 'status': _ctx['status'], 'last': _ctx['last']}
+        return {**read(data), 'status': _ctx['status'], 'last': _ctx['last'], 'yt_last': _ctx['yt_last']}
 
     @app.post('/automation')
     def set_settings(body: dict):
         try:
-            return {**save(data, body), 'status': _ctx['status'], 'last': _ctx['last']}
+            return {**save(data, body), 'status': _ctx['status'], 'last': _ctx['last'], 'yt_last': _ctx['yt_last']}
         except (ValueError, TypeError) as error:
             raise HTTPException(400, str(error))
+
+    @app.post('/automation/run')
+    def trigger_automation():
+        return run_now(data)
 
     threading.Thread(target=_loop, daemon=True, name='watch-folder').start()

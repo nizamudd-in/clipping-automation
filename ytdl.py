@@ -49,10 +49,17 @@ update_ytdlp()          # must run before yt_dlp is imported so the new version 
 import yt_dlp
 
 BLOCK_MARKERS = ('not a bot', 'sign in to confirm', 'cookies-from-browser', 'http error 403', 'http error 429', 'too many requests')
+SSL_PROXY_MARKERS = ('certificate verify failed', 'not trusted by the trust provider', 'sslerror', 'proxyerror', 'unable to connect to proxy')
+
 
 def is_blocked(error):
     text = str(error).lower()
     return any(m in text for m in BLOCK_MARKERS)
+
+
+def is_proxy_ssl(error):
+    text = str(error).lower()
+    return any(m in text for m in SSL_PROXY_MARKERS)
 
 def _config():
     saved = {}
@@ -120,6 +127,20 @@ class YDL:
                 if is_blocked(e):
                     blocked = True
                     continue
+                if is_proxy_ssl(e) and 'proxy' not in options:
+                    saved_env = {k: os.environ.pop(k) for k in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY') if k in os.environ}
+                    os.environ['no_proxy'] = '*'
+                    try:
+                        with yt_dlp.YoutubeDL({**options, 'proxy': ''}) as y:
+                            return fn(y)
+                    except Exception as direct_err:      # noqa: BLE001
+                        e = direct_err
+                        if is_blocked(e):
+                            blocked = True
+                            continue
+                    finally:
+                        os.environ.pop('no_proxy', None)
+                        os.environ.update(saved_env)
                 if not is_default:      # cookies unreadable, client unsupported, ...: just try the next way
                     continue
                 raise
